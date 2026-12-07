@@ -1,8 +1,10 @@
+#![forbid(clippy::panic, clippy::unwrap_used, clippy::expect_used)]
+
 use std::{collections::BTreeSet, io::ErrorKind::AlreadyExists, path::Path};
 
 use anyhow::Context;
-use tracing::{debug, info, trace, warn};
-use walkdir::WalkDir;
+use tracing::{debug, error, info, trace, warn};
+use walkdir::{DirEntry, WalkDir};
 const XMP_TAGSLIST: &str = "Xmp.digiKam.TagsList";
 
 enum ImageCreationResult {
@@ -124,6 +126,67 @@ fn add_image_file_tags(
     Ok(ImageCreationResult::MetadataAdded)
 }
 
+pub fn handle_entry(
+    input_abs_entry: &DirEntry,
+    input_abs_dir: &Path,
+    output_abs_dir: &Path,
+    changed_files: &mut BTreeSet<String>,
+    unchanged_files: &mut BTreeSet<String>,
+) -> anyhow::Result<()> {
+    debug!("Found entry: {:?}", &input_abs_entry.path().display());
+
+    if !input_abs_entry.file_type().is_file() {
+        debug!("skipping; not a file");
+        return Ok(());
+    }
+
+    // XXX: ignore non-image file?
+
+    let relative_path = input_abs_entry
+        .path()
+        .strip_prefix(input_abs_dir)
+        .context("Failed to find common path")?;
+    let path_str = format!("{}", relative_path.display());
+
+    let new_file_path = {
+        let mut new_file = output_abs_dir.to_path_buf();
+        new_file.push(relative_path);
+        new_file
+    };
+    info!(
+        "Copying {} to {}",
+        input_abs_entry.path().display(),
+        new_file_path.display()
+    );
+    let new_file_parent_dir = &new_file_path.parent().with_context(|| {
+        format!(
+            "No parent dir found for file {}",
+            relative_path
+                .canonicalize()
+                .unwrap_or_else(|_err| "<failed to canonicalize>".into())
+                .display()
+        )
+    })?;
+    let relative_path_parent = relative_path
+        .parent()
+        .with_context(|| format!("Failed to get parent of relative path {:?}", relative_path))?;
+    let new_tags = dir_path_to_tags(relative_path_parent).with_context(|| {
+        format!(
+            "Failed to get tags for directory {}",
+            new_file_parent_dir.display()
+        )
+    })?;
+    trace!("new tags: {new_tags:?}");
+
+    let file_set = match add_image_file_tags(input_abs_entry.path(), &new_file_path, &new_tags)? {
+        ImageCreationResult::ImageNotChanged => unchanged_files,
+        ImageCreationResult::MetadataAdded => changed_files,
+    };
+    file_set.insert(path_str);
+
+    Ok(())
+}
+
 pub fn tag_dir_images(
     input_dir: &Path,
     output_dir: &Path,
@@ -153,55 +216,26 @@ pub fn tag_dir_images(
     let mut changed_files: BTreeSet<String> = Default::default();
     let mut unchanged_files: BTreeSet<String> = Default::default();
     for input_abs_entry in WalkDir::new(&input_abs_dir) {
-        let input_abs_entry = input_abs_entry.context("Failed to read input file")?;
-        debug!("Found entry: {:?}", &input_abs_entry.path().display());
-
-        if !input_abs_entry.file_type().is_file() {
-            debug!("skipping; not a file");
+        let input_abs_entry = match input_abs_entry {
+            Ok(input_abs_entry) => input_abs_entry,
+            Err(err) => {
+                error!("Failed to read input file: {err}");
+                continue;
+            }
+        };
+        if let Err(err) = handle_entry(
+            &input_abs_entry,
+            &input_abs_dir,
+            &output_abs_dir,
+            &mut changed_files,
+            &mut unchanged_files,
+        ) {
+            error!(
+                "Failed to handle entry for {:?}: {err}",
+                input_abs_entry.path().display()
+            );
             continue;
         }
-
-        // XXX: ignore non-image file?
-
-        let relative_path = input_abs_entry
-            .path()
-            .strip_prefix(&input_abs_dir)
-            .context("Failed to find common path")?;
-        let path_str = format!("{}", relative_path.display());
-
-        let new_file_path = {
-            let mut new_file = output_abs_dir.clone();
-            new_file.push(relative_path);
-            new_file
-        };
-        info!(
-            "Copying {} to {}",
-            input_abs_entry.path().display(),
-            new_file_path.display()
-        );
-        let new_file_parent_dir = &new_file_path.parent().with_context(|| {
-            format!(
-                "No parent dir found for file {}",
-                relative_path.canonicalize().unwrap().display()
-            )
-        })?;
-        let relative_path_parent = relative_path.parent().with_context(|| {
-            format!("Failed to get parent of relative path {:?}", relative_path)
-        })?;
-        let new_tags = dir_path_to_tags(relative_path_parent).with_context(|| {
-            format!(
-                "Failed to get tags for directory {}",
-                new_file_parent_dir.display()
-            )
-        })?;
-        trace!("new tags: {new_tags:?}");
-
-        let file_set = match add_image_file_tags(input_abs_entry.path(), &new_file_path, &new_tags)?
-        {
-            ImageCreationResult::ImageNotChanged => &mut unchanged_files,
-            ImageCreationResult::MetadataAdded => &mut changed_files,
-        };
-        file_set.insert(path_str);
     }
     Ok(ChangeInfo {
         success_files: changed_files,
